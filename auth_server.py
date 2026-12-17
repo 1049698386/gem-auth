@@ -28,10 +28,10 @@ def key_valid(db, key):
     info = db["keys"].get(key)
     if not info:
         return False, "卡密不存在"
-    if time.time() > info.get("expire", 0):
-        return False, "卡密已过期"
     if info.get("disabled"):
         return False, "卡密已被禁用"
+    if time.time() > info.get("expire", 0):
+        return False, "卡密已过期"
     return True, "ok"
 
 def get_coords(db, key):
@@ -56,6 +56,35 @@ def gen():
     save(db)
     return f"生成成功：{key} （有效 {days} 天）"
 
+@app.route("/renew")
+def renew():
+    if request.args.get("pwd") != ADMIN_PWD:
+        return "密码错误", 401
+    key = str(request.args.get("key", "")).strip().upper()
+    days = int(request.args.get("days", 30))
+    db = load()
+    info = db["keys"].get(key)
+    if not info:
+        return "卡密不存在", 404
+    base = max(time.time(), float(info.get("expire", 0)))
+    info["expire"] = base + days * 86400
+    info["disabled"] = False
+    save(db)
+    exp_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(info["expire"]))
+    return f"续期成功：{key} 增加 {days} 天，新到期时间：{exp_str}"
+
+@app.route("/disable")
+def disable_key():
+    if request.args.get("pwd") != ADMIN_PWD:
+        return "密码错误", 401
+    key = str(request.args.get("key", "")).strip().upper()
+    db = load()
+    if key not in db["keys"]:
+        return "卡密不存在", 404
+    db["keys"][key]["disabled"] = True
+    save(db)
+    return f"已禁用：{key}"
+
 @app.route("/verify", methods=["POST"])
 def verify():
     data = request.json or {}
@@ -64,9 +93,11 @@ def verify():
     ok, msg = key_valid(db, key)
     if not ok:
         return jsonify({"ok": False, "msg": msg}), 403
+    info = db["keys"][key]
     return jsonify({
         "ok": True,
         "msg": "验证通过",
+        "expire": info.get("expire", 0),
         "coords": get_coords(db, key)
     })
 
@@ -79,7 +110,6 @@ def heartbeat():
     if not ok:
         return jsonify({"ok": False, "msg": msg, "commands": []}), 403
 
-    # 心跳不覆盖云端记忆的跳转坐标
     db["feedback"][key] = {
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "ts": time.time(),
@@ -101,6 +131,7 @@ def heartbeat():
     save(db)
     return jsonify({
         "ok": True,
+        "expire": db["keys"][key].get("expire", 0),
         "commands": cmds,
         "coords": get_coords(db, key)
     })
@@ -131,7 +162,6 @@ def remote_cmd():
     if not ok:
         return jsonify({"ok": False, "msg": msg}), 403
 
-    # 保存最后一次填入的跳转坐标
     if action in ("start", "update_jump", "save_coords"):
         old = get_coords(db, key)
         s = str(payload.get("server", old.get("server", "1279"))).strip()
@@ -172,10 +202,7 @@ def remote_page():
   h2 { font-size: 18px; margin: 0 0 12px 0; }
   input { background: #020617; color: #fff; border: 1px solid #334155; border-radius: 8px; padding: 10px; font-size: 14px; width: 100%; box-sizing: border-box; margin-bottom: 8px; }
   button { border: none; border-radius: 8px; padding: 10px 12px; font-weight: bold; font-size: 14px; color: #fff; margin: 4px 4px 4px 0; cursor: pointer; }
-  .green { background: #10b981; }
-  .blue { background: #3b82f6; }
-  .red { background: #ef4444; }
-  .gray { background: #475569; }
+  .green { background: #10b981; } .blue { background: #3b82f6; } .red { background: #ef4444; } .gray { background: #475569; }
   .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
   .row span { width: 26px; text-align: center; }
   .row input { flex: 1; margin-bottom: 0; }
@@ -202,7 +229,7 @@ def remote_page():
     <h2>🎯 手机远程控制</h2>
     <div>状态：<span id="status" class="badge">--</span></div>
     <div class="small" id="meta" style="margin-top:6px;"></div>
-
+    <div class="small" id="expireInfo" style="margin-top:4px; color:#fbbf24;"></div>
     <div style="margin-top:10px;">
       <button class="green" onclick="sendCmd('start')">▶ 开始</button>
       <button class="red" onclick="sendCmd('end')">⏹ 结束</button>
@@ -212,7 +239,6 @@ def remote_page():
 
   <div class="card">
     <h2>📍 跳转主城坐标</h2>
-    <div class="small" style="margin-bottom:8px;">自动记住最后一次输入</div>
     <div class="row"><span>服</span><input id="server" placeholder="区服"></div>
     <div class="row"><span>X</span><input id="jx" type="number" placeholder="X"></div>
     <div class="row"><span>Y</span><input id="jy" type="number" placeholder="Y"></div>
@@ -267,14 +293,6 @@ function applyCoords(c) {
   if (!c) return;
   const sig = `${c.server}|${c.x}|${c.y}`;
   if (sig === lastServerCoordsSig) return;
-
-  const localTs = parseFloat(localStorage.getItem('last_coords_ts') || '0');
-  const serverTs = parseFloat(c.ts || '0');
-  if (serverTs < localTs) {
-    lastServerCoordsSig = sig;
-    return;
-  }
-
   lastServerCoordsSig = sig;
   const sEl = document.getElementById('server');
   const xEl = document.getElementById('jx');
@@ -282,7 +300,6 @@ function applyCoords(c) {
   if (c.server !== undefined && c.server !== '') sEl.value = c.server;
   if (c.x !== undefined && c.x !== '') xEl.value = c.x;
   if (c.y !== undefined && c.y !== '') yEl.value = c.y;
-  saveCoordsLocal({server: sEl.value, x: xEl.value, y: yEl.value});
 }
 
 function login() {
@@ -318,7 +335,6 @@ function logout() {
 
 function sendCmd(action) {
   let payload = {};
-
   if (action === 'start') {
     const c = getJumpCoords();
     saveCoordsLocal(c);
@@ -371,6 +387,12 @@ function refresh() {
       document.getElementById('meta').innerText =
         `区服:${f.server || '-'} 坐标:${f.x || '-'},${f.y || '-'} 中心:${f.center_x || '-'},${f.center_y || '-'} 宝石:${f.gem_count || 0} 更新:${f.time || '-'}`;
 
+      if (d.expire) {
+        const expDate = new Date(d.expire * 1000).toLocaleString();
+        const leftH = Math.max(0, Math.round((d.expire - Date.now()/1000) / 3600));
+        document.getElementById('expireInfo').innerText = `到期时间: ${expDate}（剩余约 ${leftH} 小时）`;
+      }
+
       if (d.coords) applyCoords(d.coords);
 
       const cxEl = document.getElementById('cx');
@@ -421,10 +443,12 @@ def admin():
         return "密码错误", 401
     db = load()
     html = "<h2>卡密列表</h2><ul>"
+    now = time.time()
     for k, v in db["keys"].items():
         exp = time.strftime("%Y-%m-%d %H:%M", time.localtime(v["expire"]))
+        status = "已禁用" if v.get("disabled") else ("已过期" if now > v["expire"] else "正常")
         c = get_coords(db, k)
-        html += f"<li>{k} (到期: {exp}) 最后坐标: {c.get('server','')}-{c.get('x','')},{c.get('y','')}</li>"
+        html += f"<li>{k} (状态:{status}, 到期:{exp}) 坐标:{c.get('server','')}-{c.get('x','')},{c.get('y','')} <a href='/renew?pwd={ADMIN_PWD}&key={k}&days=30'>续期30天</a></li>"
     html += "</ul><h2>在线反馈</h2><table border=1 cellpadding=5><tr><th>卡密</th><th>时间</th><th>状态</th><th>区服</th><th>坐标</th><th>宝石数</th></tr>"
     for k, v in db["feedback"].items():
         html += f"<tr><td>{k}</td><td>{v.get('time','')}</td><td>{v.get('status','')}</td><td>{v.get('server','')}</td><td>{v.get('x','')},{v.get('y','')}</td><td>{v.get('gem_count',0)}</td></tr>"
